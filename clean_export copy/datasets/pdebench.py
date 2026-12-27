@@ -31,44 +31,48 @@ def _read_split_ids(splits_dir: Optional[Union[str, Path]], split: str) -> Optio
     return ids
 
 
-def _infer_h5_case_ids(h5: Any) -> List[str]:
+def _infer_h5_case_ids(h5: Any, keys: Sequence[str] = ()) -> List[str]:
     if "tensor" in h5:
         n = int(h5["tensor"].shape[0])
         return [str(i) for i in range(n)]
-    return sorted([k for k in h5.keys() if isinstance(k, str)])
+    # Root-level metadata and incomplete groups are not trainable cases.
+    import h5py
+
+    return sorted(
+        cid for cid, group in h5.items()
+        if isinstance(group, h5py.Group) and all(key in group for key in keys)
+    )
 
 
 def _load_case_tensor(h5: Any, case_id: str, keys: Sequence[str]) -> torch.Tensor:
     if "tensor" in h5:
-        x = h5["tensor"][int(case_id)]
-        arr = np.asarray(x)
-        if arr.ndim == 2:
-            arr = arr[None, ...]
-        elif arr.ndim == 3:
-            pass
-        elif arr.ndim == 4:
-            arr = arr[-1]
+        dataset = h5["tensor"]
+        # Slice time in HDF5 instead of materializing an entire trajectory.
+        if dataset.ndim == 5:
+            frame = dataset[int(case_id), -1]
+        elif dataset.ndim in (3, 4):
+            frame = dataset[int(case_id)]
         else:
-            raise ValueError(f"Unsupported tensor ndim: {arr.ndim}")
-        return torch.from_numpy(arr.astype(np.float32))
+            raise ValueError(f"Unsupported tensor ndim: {dataset.ndim - 1}")
+        arr = np.asarray(frame, dtype=np.float32)
+        return torch.from_numpy(arr[None, ...] if arr.ndim == 2 else arr)
 
     g = h5[case_id]
     chans: List[np.ndarray] = []
     for k in keys:
         if k not in g:
             raise KeyError(f"Missing key '{k}' in case '{case_id}'")
-        arr = np.asarray(g[k]).astype(np.float32)
-        if arr.ndim == 2:
-            chans.append(arr)
-        elif arr.ndim == 3:
-            chans.append(arr[-1])
-        elif arr.ndim == 4:
-            # (T, H, W, C) -> take last time step and first channel
-            # This is a heuristic for RealDiffusionReaction which has (T, H, W, 2)
-            # We assume we want the first component (u)
-            chans.append(arr[-1, ..., 0])
+        field = g[k]
+        if field.ndim == 2:
+            frame = field[...]
+        elif field.ndim == 3:
+            frame = field[-1]
+        elif field.ndim == 4:
+            # RealDiffusionReaction stores (time, height, width, component).
+            frame = field[-1, ..., 0]
         else:
-            raise ValueError(f"Unsupported dataset shape for {case_id}/{k}: {arr.shape}")
+            raise ValueError(f"Unsupported dataset shape for {case_id}/{k}: {field.shape}")
+        chans.append(np.asarray(frame, dtype=np.float32))
     stacked = np.stack(chans, axis=0)
     return torch.from_numpy(stacked)
 
@@ -143,7 +147,7 @@ class PDEBenchBase(Dataset):
         import h5py
 
         with h5py.File(self.data_path, "r") as f:
-            all_ids = _infer_h5_case_ids(f)
+            all_ids = _infer_h5_case_ids(f, self.keys)
 
         split_ids = _read_split_ids(self.splits_dir, split)
         if split_ids is None:
@@ -154,21 +158,23 @@ class PDEBenchBase(Dataset):
 
         self.norm_stats: Optional[Dict[str, float]] = None
         if self.normalize:
-            self.norm_stats = self._get_or_compute_norm_stats()
+            self.norm_stats = self._get_or_compute_norm_stats(all_ids)
 
     def __len__(self) -> int:
         return len(self.case_ids)
 
-    def _get_or_compute_norm_stats(self) -> Dict[str, float]:
+    def _get_or_compute_norm_stats(self, all_ids: Sequence[str]) -> Dict[str, float]:
         if self.splits_dir is None:
             raise ValueError("splits_dir must be provided when normalize=True")
         stats_path = _as_path(self.splits_dir) / "norm_stat.npz"
         if stats_path.exists():
-            data = np.load(stats_path)
-            return {k: float(data[k]) for k in data.files}
+            with np.load(stats_path) as data:
+                return {k: float(data[k]) for k in data.files}
 
         train_ids = _read_split_ids(self.splits_dir, "train")
         if train_ids is None:
+            if self.split != "train":
+                raise ValueError("Normalization needs train.txt or cached training statistics")
             train_ids = self.case_ids
 
         import h5py
@@ -177,18 +183,23 @@ class PDEBenchBase(Dataset):
         sumsq = {k: 0.0 for k in self.keys}
         counts = {k: 0 for k in self.keys}
         with h5py.File(self.data_path, "r") as f:
+            # Validation/test may be constructed first. The training cases are
+            # deliberately absent from self.case_ids on those splits.
+            valid = set(all_ids)
             for cid in train_ids:
-                if cid not in self.case_ids and "tensor" not in f:
+                if cid not in valid:
                     continue
                 x = _load_case_tensor(f, cid, self.keys)
                 for i, k in enumerate(self.keys):
-                    v = x[i].float()
+                    v = x[i].double()
                     sums[k] += float(v.sum().item())
                     sumsq[k] += float((v * v).sum().item())
                     counts[k] += int(v.numel())
         out: Dict[str, float] = {}
         for k in self.keys:
-            c = max(counts[k], 1)
+            c = counts[k]
+            if not c:
+                raise ValueError(f"No valid training observations for {k!r}")
             mean = sums[k] / float(c)
             var = max(sumsq[k] / float(c) - mean * mean, 1e-12)
             std = float(np.sqrt(var))
@@ -390,21 +401,12 @@ class PDEBenchDataModule:
 
     def setup(self, stage: Optional[str] = None) -> None:
         cfg = self.config
-        # Use .get() or item access to avoid conflict with DictConfig methods like .keys()
-        if isinstance(cfg, DictConfig):
-            keys = list(cfg.get("keys", []))
-            normalize = bool(cfg.get("normalize", False))
-            image_size = cfg.get("image_size", None)
-            splits_dir = cfg.get("splits_dir", None)
-            obs_cfg_raw = cfg.get("observation")
-        else:
-            keys = list(cfg.get("keys", []))
-            normalize = bool(cfg.get("normalize", False))
-            image_size = cfg.get("image_size", None)
-            splits_dir = cfg.get("splits_dir", None)
-            obs_cfg_raw = cfg.get("observation")
-
-        obs_cfg = _parse_obs_cfg(obs_cfg_raw)
+        # Attribute access to DictConfig.keys returns the mapping method.
+        keys = list(cfg.get("keys", []))
+        normalize = bool(cfg.get("normalize", False))
+        image_size = cfg.get("image_size")
+        splits_dir = cfg.get("splits_dir")
+        obs_cfg = _parse_obs_cfg(cfg.get("observation"))
         mode = obs_cfg.mode
 
         if str(mode).lower() == "sr":
